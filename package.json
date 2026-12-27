@@ -5,12 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"tsx watch src/server.ts\" \"vite --host 0.0.0.0\"",
-    "build": "tsc --noEmit && vite build && esbuild src/server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.js",
+    "build": "tsc --noEmit && vite build",
+    "build:local": "npm run build && esbuild src/server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.js",
     "start": "node dist/server.js",
-    "test": "npm run build && node --test",
+    "test": "npm run build:local && node --test",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.121.0",
     "bcryptjs": "^2.4.3",
     "better-sqlite3": "^11.10.0",
     "dotenv": "^16.4.7",

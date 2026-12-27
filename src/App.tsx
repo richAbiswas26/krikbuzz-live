@@ -21,6 +21,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { createClient, type RealtimeChannel, type SupabaseClient } from "@supabase/supabase-js";
 import type {
   Ball,
   ChatMessage,
@@ -261,89 +262,134 @@ export default function App() {
 
   useEffect(() => {
     let socket: WebSocket | undefined;
+    let supabaseChannel: RealtimeChannel | undefined;
+    let realtimeClient: SupabaseClient | undefined;
     let retryTimer = 0;
     let refreshTimer = 0;
     let stopped = false;
     let retry = 0;
 
-    async function connect() {
-      try {
-        if (latestSeq.current === 0) {
-          const result = await request<{ balls: Ball[] }>(
-            `/api/matches/${MATCH_ID}/balls?limit=14`,
-          );
-          if (stopped) return;
-          setBalls(result.balls);
-          latestSeq.current = result.balls.at(-1)?.seq ?? 0;
-        }
-      } catch (reason) {
-        if (!stopped) setError(reason instanceof Error ? reason.message : "Couldn’t load the ball feed.");
-      }
-      if (stopped) return;
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      socket = new WebSocket(
-        `${protocol}//${window.location.host}/ws?matchId=${MATCH_ID}&since=${latestSeq.current}`,
+    const mergeBalls = (incoming: Ball[]) => {
+      if (incoming.length === 0) return;
+      latestSeq.current = incoming.reduce(
+        (max, ball) => Math.max(max, ball.seq),
+        latestSeq.current,
       );
-      socket.onopen = () => {
-        retry = 0;
-        setConnected(true);
-      };
-      socket.onmessage = (event) => {
-        const message = JSON.parse(event.data as string) as SocketMessage;
-        if (message.type === "ball") {
-          if (message.seq <= latestSeq.current) return;
-          latestSeq.current = message.seq;
-          setBalls((current) => [...current.filter((ball) => ball.seq !== message.seq), message].slice(-14));
-          setMatch((current) => {
-            if (!current || message.innings !== current.current_innings) return current;
-            const legalBalls = current.legal_balls + message.legal_delivery;
-            return {
-              ...current,
-              legal_balls: legalBalls,
-              innings_runs: current.innings_runs + message.total_runs,
-              wickets: current.wickets + message.wicket,
-              run_rate: legalBalls === 0
-                ? 0
-                : (current.innings_runs + message.total_runs) / (legalBalls / 6),
-              current_over: Math.floor(legalBalls / 6) + 1,
-              over_started: legalBalls % 6 !== 0 || message.legal_delivery === 0,
-            };
-          });
-          window.clearTimeout(refreshTimer);
-          refreshTimer = window.setTimeout(() => {
-            void loadMatch();
-            if (message.ball_in_over === 6 || message.wicket) void loadLeaderboard();
-          }, 100);
-          window.setTimeout(() => feedRef.current?.scrollTo({ top: 0, behavior: "smooth" }), 50);
-        } else if (message.type === "commentary") {
-          setBalls((current) =>
-            current.map((ball) =>
-              ball.seq === message.seq ? { ...ball, commentary: message.commentary } : ball,
-            ),
-          );
-        } else if (message.type === "chat") {
-          setMessages((current) =>
-            [...current.filter((item) => item.id !== message.id), message].slice(-40),
-          );
+      setBalls((current) => {
+        const bySequence = new Map(current.map((ball) => [ball.seq, ball]));
+        for (const ball of incoming) bySequence.set(ball.seq, ball);
+        return [...bySequence.values()].sort((left, right) => left.seq - right.seq).slice(-14);
+      });
+    };
+    const handleBall = (ball: Ball) => {
+      const sequence = Number(ball.seq);
+      if (!Number.isSafeInteger(sequence) || sequence <= latestSeq.current) return;
+      const normalized = { ...ball, seq: sequence };
+      latestSeq.current = sequence;
+      mergeBalls([normalized]);
+      window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => {
+        void loadMatch();
+        if (normalized.ball_in_over === 6 || normalized.wicket) void loadLeaderboard();
+      }, 100);
+      window.setTimeout(() => feedRef.current?.scrollTo({ top: 0, behavior: "smooth" }), 50);
+    };
+    const handleCommentary = (ball: Ball) => {
+      setBalls((current) => current.map((item) =>
+        item.seq === Number(ball.seq) ? { ...item, commentary: ball.commentary } : item,
+      ));
+    };
+    const handleCommentaryUpdate = (seq: number, commentary: string) => {
+      setBalls((current) => current.map((item) =>
+        item.seq === seq ? { ...item, commentary } : item,
+      ));
+    };
+    const handleChat = (message: ChatMessage) => {
+      const normalized = { ...message, id: Number(message.id) };
+      setMessages((current) =>
+        [...current.filter((item) => item.id !== normalized.id), normalized].slice(-40),
+      );
+    };
+    const syncReplay = async () => {
+      const path = latestSeq.current === 0
+        ? `/api/matches/${MATCH_ID}/balls?limit=14`
+        : `/api/matches/${MATCH_ID}/balls?since=${latestSeq.current}`;
+      const result = await request<{ balls: Ball[] }>(path);
+      if (!stopped) mergeBalls(result.balls);
+    };
+
+    const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+    const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+    if (supabaseUrl && supabaseAnonKey) {
+      realtimeClient = createClient(supabaseUrl, supabaseAnonKey);
+      supabaseChannel = realtimeClient
+        .channel(`match-${MATCH_ID}`)
+        .on(
+          "postgres_changes",
+          { event: "INSERT", schema: "public", table: "balls", filter: `match_id=eq.${MATCH_ID}` },
+          (payload) => handleBall(payload.new as Ball),
+        )
+        .on(
+          "postgres_changes",
+          { event: "UPDATE", schema: "public", table: "balls", filter: `match_id=eq.${MATCH_ID}` },
+          (payload) => handleCommentary(payload.new as Ball),
+        )
+        .on(
+          "postgres_changes",
+          { event: "INSERT", schema: "public", table: "chat_messages", filter: `match_id=eq.${MATCH_ID}` },
+          (payload) => handleChat(payload.new as ChatMessage),
+        )
+        .subscribe((status) => {
+          setConnected(status === "SUBSCRIBED");
+          if (status === "SUBSCRIBED") {
+            void syncReplay().catch((reason: unknown) => {
+              if (!stopped) setError(reason instanceof Error ? reason.message : "Couldn’t replay the live feed.");
+            });
+          }
+        });
+    } else {
+      async function connect() {
+        try {
+          if (latestSeq.current === 0) await syncReplay();
+        } catch (reason) {
+          if (!stopped) setError(reason instanceof Error ? reason.message : "Couldn’t load the ball feed.");
         }
-      };
-      socket.onclose = () => {
-        setConnected(false);
-        if (!stopped) {
-          const delay = Math.min(1000 * 2 ** retry, 10_000);
-          retry += 1;
-          retryTimer = window.setTimeout(() => void connect(), delay);
-        }
-      };
-      socket.onerror = () => socket?.close();
+        if (stopped) return;
+        const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+        socket = new WebSocket(
+          `${protocol}//${window.location.host}/ws?matchId=${MATCH_ID}&since=${latestSeq.current}`,
+        );
+        socket.onopen = () => {
+          retry = 0;
+          setConnected(true);
+        };
+        socket.onmessage = (event) => {
+          const message = JSON.parse(event.data as string) as SocketMessage;
+          if (message.type === "ball") handleBall(message);
+          else if (message.type === "commentary") handleCommentaryUpdate(message.seq, message.commentary);
+          else if (message.type === "chat") handleChat(message);
+        };
+        socket.onclose = () => {
+          setConnected(false);
+          if (!stopped) {
+            const delay = Math.min(1000 * 2 ** retry, 10_000);
+            retry += 1;
+            retryTimer = window.setTimeout(() => void connect(), delay);
+          }
+        };
+        socket.onerror = () => socket?.close();
+      }
+      void connect();
     }
 
-    void connect();
     return () => {
       stopped = true;
       window.clearTimeout(retryTimer);
       window.clearTimeout(refreshTimer);
       socket?.close();
+      if (supabaseChannel && realtimeClient) {
+        void realtimeClient.removeChannel(supabaseChannel);
+      }
     };
   }, [loadLeaderboard, loadMatch]);
 
